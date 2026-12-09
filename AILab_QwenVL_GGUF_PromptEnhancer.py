@@ -13,11 +13,13 @@
 import base64
 import gc
 import hashlib
+import inspect
 import json
 import os
 import re
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 import torch
 from huggingface_hub import hf_hub_download, snapshot_download
@@ -38,7 +40,10 @@ from wildcard_util import expand_wildcard_tokens
 import sys
 sys.path.append(str(Path(__file__).parent))
 from AILab_QwenVL import PROMPT_CACHE, ensure_cuda_vram_headroom, get_cache_key, get_alternative_cache_key, save_prompt_cache, CAMERA_TAG_OPTIONS, CAMERA_TAG_TOOLTIP, CAMERA_TAG_DESCRIPTIONS, STYLE_TAG_OPTIONS, STYLE_TAG_TOOLTIP, STYLE_TAG_DESCRIPTIONS, add_danbooru_guidance, camera_directive_location, style_reference_guard
-from AILab_QwenVL_GGUF import read_gguf_architecture, find_in_llm_paths, _filter_kwargs_for_callable
+from AILab_QwenVL_GGUF import (
+    QWEN4_BACKEND_ERROR, QWEN4_REPO_ID, _filter_kwargs_for_callable,
+    _qwen4_model_shards, find_in_llm_paths, is_qwen4_secondary_shard, read_gguf_architecture,
+)
 from qwenvl_presets import (
     TEXT_STYLE_NAMES, TEXT_PROMPTS, TEXT_DURATIONS, TRANSLATION_PROMPT,
     DURATION_OPTIONS, DEFAULT_DURATION, resolve_text_style,
@@ -134,7 +139,7 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
                 # Skip mmproj files — they are vision projectors, not text models
                 if "mmproj" in gguf_file.name.lower():
                     continue
-                if gguf_file.name in existing_filenames:
+                if gguf_file.name in existing_filenames or is_qwen4_secondary_shard(gguf_file.name):
                     continue
                 display = f"[local] {gguf_file.name}"
                 local_models[display] = {
@@ -411,8 +416,12 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
 
     def _load_model(self, model_name, device):
         resolved = self._resolve_model_path(model_name)
-        self._maybe_download_model(model_name, resolved)
         model_cfg = self.gguf_models["models"].get(model_name, {})
+        is_qwen4 = model_cfg.get("repo_id") == QWEN4_REPO_ID
+        if is_qwen4 and "model_shards" not in inspect.signature(Llama).parameters:
+            raise RuntimeError(QWEN4_BACKEND_ERROR)
+        self._maybe_download_model(model_name, resolved)
+        model_shards = _qwen4_model_shards(resolved) if is_qwen4 else []
         context_length = model_cfg.get("context_length", 32768)
         signature = (resolved, context_length, device)
         if self.llm is not None and self.current_signature == signature:
@@ -458,7 +467,22 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
         if self.is_qwen35:
             print(f"[QwenVL] Qwen3 family detected (arch={arch}): Will disable thinking via /no_think + chat_template_kwargs/reasoning.")
 
-        self.llm = Llama(**kwargs)
+        if is_qwen4:
+            from llama_cpp.llama_chat_format import Jinja2ChatFormatter, chat_formatter_to_chat_completion_handler
+
+            kwargs.pop("chat_format")
+            kwargs["model_shards"] = model_shards
+            self.llm = Llama(**kwargs)
+            formatter = Jinja2ChatFormatter(
+                template=self.llm.metadata["tokenizer.chat_template"],
+                bos_token="",
+                eos_token="<|im_end|>",
+                stop_token_ids=[self.llm.token_eos()],
+            )
+            self.llm.chat_handler = chat_formatter_to_chat_completion_handler(partial(formatter, enable_thinking=False))
+        else:
+            self.llm = Llama(**kwargs)
+        self.is_qwen4 = is_qwen4
         self.current_signature = signature
 
     def _invoke_llama(
@@ -492,7 +516,9 @@ class AILab_QwenVL_GGUF_PromptEnhancer:
 
             effective_user = user
             extra_kwargs = {}
-            if getattr(self, "is_qwen35", False):
+            if self.is_qwen4:
+                extra_kwargs.update(top_k=20, min_p=0.0, presence_penalty=1.5)
+            elif getattr(self, "is_qwen35", False):
                 effective_user = "/no_think\n" + user
                 extra_kwargs["chat_template_kwargs"] = {"enable_thinking": False}
                 extra_kwargs["reasoning"] = False

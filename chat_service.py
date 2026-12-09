@@ -702,12 +702,14 @@ def _chat_guides_for(graph, has_images=False):
     )
 
 
-def build_prompt(messages, graph, enable_thinking=False, has_images=False, has_video=False):
+def build_prompt(messages, graph, enable_thinking=False, has_images=False, has_video=False, has_full_video=False):
     history = "\n".join(f"{item['role'].upper()}: {item['content']}" for item in messages)
     snapshot = json.dumps(graph, ensure_ascii=False, separators=(",", ":"))
     instruction = BASE_SYSTEM_PROMPT + _preset_guides(graph, messages, has_images) + _chat_guides_for(graph, has_images)
     instruction += THINKING_INSTRUCTION if enable_thinking else NO_THINKING_INSTRUCTION
-    if has_video:
+    if has_full_video:
+        instruction += "\nVIDEO INPUT: a video clip is attached to the latest user message."
+    elif has_video:
         instruction += "\nVIDEO INPUT: sampled frames from a video clip are attached to the latest user message. Treat them as the clip itself when the user asks to review, critique, or refine a generated video."
     return f"{instruction}\n\nWORKFLOW SNAPSHOT:\n{snapshot}\n\nCONVERSATION:\n{history}\n\nJSON RESPONSE:"
 
@@ -1105,7 +1107,9 @@ class ChatRuntime:
                 break
         graph = validate_graph(graph)
         images = validate_images(images or [])
-        video = validate_images(video or [], MAX_VIDEO_FRAMES)
+        full_video = isinstance(video, Path)
+        if not full_video:
+            video = validate_images(video or [], MAX_VIDEO_FRAMES)
         directives = directives if isinstance(directives, dict) else {}
         sel_config = str(directives.get("config") or "auto")
         sel_text = str(directives.get("text") or "")
@@ -1125,13 +1129,15 @@ class ChatRuntime:
             model_name = available[0]
         elif model_name not in available:
             raise ValueError(f"unknown model '{model_name}'")
+        if full_video and (backend != "gguf" or not sys.modules["AILab_QwenVL_GGUF"].is_qwen4_model(model_name)):
+            raise ValueError("Full video uploads require a Qwen4 GGUF model.")
         enable_thinking = bool(options.get("thinking", False))
         options = dict(options)
         if enable_thinking:
             # Thinking consumes tokens before the JSON reply; a small budget
             # truncates the response after the reasoning and no JSON is emitted.
             options["max_tokens"] = max(int(options.get("max_tokens", 1024)), 4096)
-        prompt = build_prompt(messages, graph, enable_thinking, bool(images), bool(video))
+        prompt = build_prompt(messages, graph, enable_thinking, bool(images), bool(video), full_video)
         with self._lock:
             text = self._generate(backend, model_name, prompt, options, enable_thinking, images, video)
         result = parse_model_response(text)
@@ -1146,7 +1152,7 @@ class ChatRuntime:
             {"role": "assistant", "content": (text or "")[:2000]},
             {"role": "user", "content": "Your reply was not a JSON object. Return ONLY the JSON object described in the system instructions — no preamble, no extra text."},
         ]
-        retry_prompt = build_prompt(retry_messages, graph, enable_thinking, bool(images), bool(video))
+        retry_prompt = build_prompt(retry_messages, graph, enable_thinking, bool(images), bool(video), full_video)
         with self._lock:
             retry_text = self._generate(backend, model_name, retry_prompt, options, enable_thinking, images, video)
         retry_result = parse_model_response(retry_text)
@@ -1208,19 +1214,22 @@ class ChatRuntime:
             options.get("top_k"),
             options.get("pool_size"),
         )
-        # `images`/`video` arrive already validated to bytes by chat()
-        images_b64 = [base64.b64encode(data).decode("ascii") for data in (images or []) + (video or [])]
+        video_path = video if isinstance(video, Path) else None
+        frames = [] if video_path is not None else (video or [])
+        images_b64 = [base64.b64encode(data).decode("ascii") for data in (images or []) + frames]
+        qwen4 = instance.is_qwen4
         return instance._invoke(
             SYSTEM_PROMPT,
             prompt,
             images_b64,
             int(options.get("max_tokens", 1024)),
-            float(options.get("temperature", 0.2)),
-            float(options.get("top_p", 0.9)),
-            float(options.get("repetition_penalty", 1.05)),
+            options.get("temperature", None if qwen4 else 0.2),
+            options.get("top_p", None if qwen4 else 0.9),
+            options.get("repetition_penalty", None if qwen4 else 1.05),
             int(options.get("seed", 1)),
             model_name,
             enable_thinking=enable_thinking,
+            video_path=video_path,
         )
 
     def unload(self, backend="all"):

@@ -1,8 +1,12 @@
 import asyncio
 import html
 import importlib.util
+import json
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 from aiohttp import web
 import folder_paths
@@ -103,29 +107,56 @@ async def _chat_assets(request):
 @PromptServer.instance.routes.post("/qwenvl/chat")
 async def _chat(request):
     try:
-        data = await request.json()
+        clip = None
+        if request.content_type == "multipart/form-data":
+            form = await request.post()
+            data = json.loads(form.get("payload", "null"))
+            clip = form.get("video")
+            if not isinstance(clip, web.FileField):
+                raise ValueError("A video file is required.")
+        else:
+            data = await request.json()
         if not isinstance(data, dict):
             raise ValueError("request body must be an object")
         options = data.get("options") or {}
         if not isinstance(options, dict):
             raise ValueError("options must be an object")
-        result = await asyncio.to_thread(
-            CHAT_RUNTIME.chat,
+        args = (
             data.get("backend"),
             data.get("model"),
             data.get("messages"),
             data.get("graph"),
             options,
             data.get("images"),
-            data.get("video"),
-            data.get("directives"),
         )
+        directives = data.get("directives")
+        if clip is None:
+            result = await asyncio.to_thread(CHAT_RUNTIME.chat, *args, data.get("video"), directives)
+        else:
+            # Give the worker its own handle so it can finish after a client disconnect.
+            with os.fdopen(os.dup(clip.file.fileno()), "rb") as source:
+                job = asyncio.create_task(asyncio.to_thread(_chat_with_video, source, args, directives))
+                try:
+                    result = await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    await job
+                    raise
         return web.json_response(result)
+    except web.HTTPException:
+        raise
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
     except Exception as error:
         print(f"[QwenVL Chat] {error}")
         return web.json_response({"error": "Chat generation failed. Check the ComfyUI console."}, status=500)
+
+
+def _chat_with_video(source, args, directives):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "clip"
+        with path.open("wb") as target:
+            shutil.copyfileobj(source, target)
+        return CHAT_RUNTIME.chat(*args, path, directives)
 
 
 @PromptServer.instance.routes.post("/qwenvl/chat/unload")

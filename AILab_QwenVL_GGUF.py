@@ -16,9 +16,12 @@ import io
 import inspect
 import json
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,6 +118,12 @@ NODE_DIR = Path(__file__).parent
 CONFIG_PATH = NODE_DIR / "hf_models.json"
 SYSTEM_PROMPTS_PATH = NODE_DIR / "AILab_System_Prompts.json"
 GGUF_CONFIG_PATH = NODE_DIR / "gguf_models.json"
+QWEN4_REPO_ID = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+QWEN4_BACKEND_ERROR = (
+    "[QwenVL] Qwen4 requires a Qwen4-capable JamePeng llama-cpp-python build "
+    "(0.4.10 or newer) with Generic MTMD support."
+)
+QWEN4_VIDEO_INPUT = ("VIDEO", {"tooltip": "Full clip for Qwen4 GGUF. Connect the VIDEO output of Load Video or QwenVL Load Media."})
 
 
 def _load_prompt_config():
@@ -266,7 +275,7 @@ def _scan_local_gguf_models(base_dir: Path, existing_filenames: set[str]) -> dic
 
         for model_file in model_files:
             # Skip if this filename is already in the JSON catalog
-            if model_file.name in existing_filenames:
+            if model_file.name in existing_filenames or is_qwen4_secondary_shard(model_file.name):
                 continue
 
             display = f"[local] {model_file.name}"
@@ -290,6 +299,10 @@ def _scan_local_gguf_models(base_dir: Path, existing_filenames: set[str]) -> dic
         print(f"[QwenVL] Discovered {len(local_models)} local GGUF model(s) on disk")
 
     return local_models
+
+
+def is_qwen4_secondary_shard(filename: str) -> bool:
+    return filename.startswith("Qwen4-35B-A3B-Uncensored-") and filename.endswith("-00002-of-00002.gguf")
 
 
 def _load_gguf_vl_catalog():
@@ -512,11 +525,24 @@ def _resolve_model_entry(model_name: str) -> GGUFVLResolved:
     )
 
 
+def is_qwen4_model(model_name: str) -> bool:
+    entry = GGUF_VL_CATALOG["models"].get(model_name, {})
+    return entry.get("repo_id") == QWEN4_REPO_ID
+
+
+def _qwen4_model_shards(model_path: Path) -> list[str]:
+    prefix, suffix = model_path.name.rsplit("-00001-", 1)
+    shard = model_path.with_name(f"{prefix}-00002-{suffix}")
+    _download_single_file([QWEN4_REPO_ID], shard.name, shard)
+    return [str(shard)]
+
+
 class QwenVLGGUFBase:
     def __init__(self):
         self.llm = None
         self.chat_handler = None
         self.current_signature = None
+        self.is_qwen4 = False
 
     def clear(self):
         print(f"[QwenVL GGUF DEBUG] Starting VRAM cleanup...")
@@ -591,6 +617,18 @@ class QwenVLGGUFBase:
         self._load_backend()
 
         resolved = _resolve_model_entry(model_name)
+        from llama_cpp import Llama
+
+        is_qwen4 = resolved.repo_id == QWEN4_REPO_ID
+        if is_qwen4:
+            try:
+                from llama_cpp.llama_multimodal import GenericMTMDChatHandler
+            except ImportError as exc:
+                raise RuntimeError(QWEN4_BACKEND_ERROR) from exc
+            if "model_shards" not in inspect.signature(Llama).parameters:
+                raise RuntimeError(QWEN4_BACKEND_ERROR)
+
+        model_shards = []
 
         # Local models store absolute paths — use them directly, skip download logic
         if Path(resolved.model_filename).is_absolute():
@@ -635,6 +673,9 @@ class QwenVLGGUFBase:
                         raise FileNotFoundError(f"[QwenVL] mmproj not found locally and no repo_id provided: {mmproj_path}")
                     _download_single_file(repo_ids, resolved.mmproj_filename, mmproj_path)
 
+        if is_qwen4:
+            model_shards = _qwen4_model_shards(model_path)
+
         device_kind = _pick_device(device)
 
         n_ctx = int(ctx) if ctx is not None else resolved.context_length
@@ -675,10 +716,18 @@ class QwenVLGGUFBase:
             torch.cuda.synchronize()
             time.sleep(0.1)  # Brief pause for cleanup to complete
 
-        from llama_cpp import Llama
-
         self.chat_handler = None
-        if has_mmproj:
+        if is_qwen4:
+            self.chat_handler = GenericMTMDChatHandler(
+                mmproj_path=str(mmproj_path),
+                image_max_tokens=img_max,
+                batch_max_tokens=min(n_batch_val, 1024),
+                use_gpu=device_kind == "cuda" and n_gpu_layers != 0,
+                video_fps_target=1.0,
+                video_no_soundtrack=True,
+                verbose=False,
+            )
+        elif has_mmproj:
             handler_cls = None
             try:
                 from llama_cpp.llama_chat_format import Qwen3VLChatHandler
@@ -732,6 +781,16 @@ class QwenVLGGUFBase:
             llm_kwargs["chat_handler"] = self.chat_handler
             llm_kwargs["image_min_tokens"] = 1024
             llm_kwargs["image_max_tokens"] = img_max
+        if is_qwen4:
+            llm_kwargs = {
+                "model_path": str(model_path),
+                "model_shards": model_shards,
+                "chat_handler": self.chat_handler,
+                "n_ctx": n_ctx,
+                "n_gpu_layers": n_gpu_layers,
+                "n_batch": n_batch_val,
+                "verbose": False,
+            }
 
         print(f"[QwenVL] Loading GGUF: {model_path.name} (device={device_kind}, gpu_layers={n_gpu_layers}, ctx={n_ctx})")
         llm_kwargs_filtered = _filter_kwargs_for_callable(getattr(Llama, "__init__", Llama), llm_kwargs)
@@ -744,6 +803,8 @@ class QwenVLGGUFBase:
             print("[QwenVL] Warning: device=cuda selected but n_gpu_layers=0; model will run on CPU.")
 
         self.llm = Llama(**llm_kwargs_filtered)
+        self.is_qwen4 = is_qwen4
+        self.qwen4_top_k = top_k_val
         self.current_signature = signature
 
     def _invoke(
@@ -752,13 +813,14 @@ class QwenVLGGUFBase:
         user_prompt: str,
         images_b64: list[str],
         max_tokens: int,
-        temperature: float,
-        top_p: float,
-        repetition_penalty: float,
+        temperature: float | None,
+        top_p: float | None,
+        repetition_penalty: float | None,
         seed: int,
         model_name: str = "",
         enable_thinking: bool = False,
         raw_output: bool = False,
+        video_path: Path | None = None,
     ) -> str:
         ensure_cuda_vram_headroom("QwenVL GGUF", min_free_gb=1.0, min_free_ratio=0.08)
         if self.llm is not None and hasattr(self.llm, "reset"):
@@ -767,12 +829,20 @@ class QwenVLGGUFBase:
             except Exception as exc:
                 print(f"[QwenVL GGUF DEBUG] llama context reset skipped: {exc}")
 
-        if images_b64:
+        if video_path is not None:
+            if not self.is_qwen4:
+                raise ValueError("[QwenVL] A full video clip requires a Qwen4 GGUF model.")
+            if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
+                raise RuntimeError("[QwenVL] Qwen4 video requires ffmpeg and ffprobe on PATH.")
+
+        if images_b64 or video_path is not None:
             content = [{"type": "text", "text": user_prompt}]
             for img in images_b64:
                 if not img:
                     continue
                 content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}})
+            if video_path is not None:
+                content.append({"type": "video", "video": str(video_path)})
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
@@ -785,7 +855,13 @@ class QwenVLGGUFBase:
 
         start = time.perf_counter()
         extra_kwargs = {}
-        if getattr(self, "is_qwen35", False):
+        if self.is_qwen4:
+            self.chat_handler.extra_template_arguments["enable_thinking"] = bool(enable_thinking)
+            temperature = temperature if temperature is not None else (1.0 if enable_thinking else 0.7)
+            top_p = top_p if top_p is not None else (0.95 if enable_thinking else 0.8)
+            repetition_penalty = repetition_penalty if repetition_penalty is not None else 1.0
+            extra_kwargs.update(top_k=self.qwen4_top_k, min_p=0.0, presence_penalty=0.0 if enable_thinking else 1.5)
+        elif getattr(self, "is_qwen35", False):
             extra_kwargs["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
             extra_kwargs["reasoning"] = bool(enable_thinking)
             extra_kwargs = _filter_kwargs_for_callable(self.llm.create_chat_completion, extra_kwargs)
@@ -848,6 +924,7 @@ class QwenVLGGUFBase:
         image3=None,
         duration=DEFAULT_DURATION,
         custom_system_prompt="",
+        video_clip=None,
     ):
         print(f"[QwenVL GGUF DEBUG] Starting run with seed={seed}, keep_last_prompt={keep_last_prompt}")
 
@@ -872,6 +949,10 @@ class QwenVLGGUFBase:
             else:
                 print(f"[QwenVL GGUF] No previous prompt found, returning empty")
                 return ("",)
+
+        is_qwen4 = is_qwen4_model(model_name)
+        if video_clip is not None and not is_qwen4:
+            raise ValueError("[QwenVL] The video_clip input requires a Qwen4 GGUF model. Use video for a frame batch.")
 
         # Always generate when keep last prompt is disabled
         print(f"[QwenVL GGUF] Keep last prompt disabled - generating new prompt")
@@ -945,8 +1026,9 @@ class QwenVLGGUFBase:
             full_prompt = prompt
             # llama.cpp accounts for chat-template and image tokens and clamps
             # completion length to the remaining context (or rejects oversized input).
-            ctx = min(int(ctx or 32000), 32000)
-            max_tokens = min(int(max_tokens), ctx)
+            if not is_qwen4:
+                ctx = min(int(ctx or 32000), 32000)
+                max_tokens = min(int(max_tokens), ctx)
 
         print(f"[QwenVL GGUF DEBUG] Final prompt: {full_prompt[:100]}...")
 
@@ -1019,21 +1101,27 @@ class QwenVLGGUFBase:
             print(f"[QwenVL GGUF DEBUG] Starting generation...")
             # Prepend /no_think for Qwen3.5 models (enable_thinking is deprecated in recent llama.cpp)
             effective_prompt = ("/no_think\n" + full_prompt) if getattr(self, "is_qwen35", False) and not is_custom else full_prompt
-            text = self._invoke(
-                system_prompt=custom_system_prompt if is_custom else (
-                    "You are a helpful vision-language assistant. "
-                    "Answer directly with the final answer only. No <think> and no reasoning."
-                ),
-                raw_output=is_custom,
-                user_prompt=effective_prompt,
-                images_b64=images_b64 if self.chat_handler is not None else [],
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                repetition_penalty=repetition_penalty,
-                seed=seed,
-                model_name=model_name,
-            )
+            with ExitStack() as media:
+                video_path = None
+                if video_clip is not None:
+                    video_path = Path(media.enter_context(tempfile.TemporaryDirectory())) / "clip.mp4"
+                    video_clip.save_to(str(video_path))
+                text = self._invoke(
+                    system_prompt=custom_system_prompt if is_custom else (
+                        "You are a helpful vision-language assistant. "
+                        "Answer directly with the final answer only. No <think> and no reasoning."
+                    ),
+                    raw_output=is_custom,
+                    user_prompt=effective_prompt,
+                    images_b64=images_b64 if self.chat_handler is not None else [],
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    seed=seed,
+                    model_name=model_name,
+                    video_path=video_path,
+                )
 
             if not is_custom:
                 text = normalize_minimax_output(text, preset_prompt, has_image=image is not None, duration=duration)
@@ -1098,6 +1186,7 @@ class AILab_QwenVL_GGUF(QwenVLGGUFBase):
                 "video": ("IMAGE", {"tooltip": "Video frames input. Use frame_count to control how many frames are sampled."}),
                 "duration": (DURATION_OPTIONS, {"default": DEFAULT_DURATION, "tooltip": "Clip length for duration-aware presets (MiniMax/LTX/Wan). Ignored by image presets."}),
                 "custom_system_prompt": CUSTOM_SYSTEM_PROMPT_INPUT,
+                "video_clip": QWEN4_VIDEO_INPUT,
             },
         }
 
@@ -1122,7 +1211,9 @@ class AILab_QwenVL_GGUF(QwenVLGGUFBase):
         video=None,
         duration=DEFAULT_DURATION,
         custom_system_prompt="",
+        video_clip=None,
     ):
+        is_qwen4 = is_qwen4_model(model_name)
         return self.run(
             model_name=model_name,
             preset_prompt=preset_prompt,
@@ -1134,9 +1225,10 @@ class AILab_QwenVL_GGUF(QwenVLGGUFBase):
             frame_count=16,
             duration=duration,
             custom_system_prompt=custom_system_prompt,
+            video_clip=video_clip,
             max_tokens=max_tokens,
-            temperature=0.6,
-            top_p=0.9,
+            temperature=None if is_qwen4 else 0.6,
+            top_p=None if is_qwen4 else 0.9,
             repetition_penalty=1.0,
             seed=seed,
             keep_model_loaded=keep_model_loaded,
@@ -1197,6 +1289,7 @@ class AILab_QwenVL_GGUF_Advanced(QwenVLGGUFBase):
                 "video": ("IMAGE", {"tooltip": "Video frames input. Use frame_count to control how many frames are sampled."}),
                 "duration": (DURATION_OPTIONS, {"default": DEFAULT_DURATION, "tooltip": "Clip length for duration-aware presets (MiniMax/LTX/Wan). Ignored by image presets."}),
                 "custom_system_prompt": CUSTOM_SYSTEM_PROMPT_INPUT,
+                "video_clip": QWEN4_VIDEO_INPUT,
             },
         }
 
@@ -1233,6 +1326,7 @@ class AILab_QwenVL_GGUF_Advanced(QwenVLGGUFBase):
         video=None,
         duration=DEFAULT_DURATION,
         custom_system_prompt="",
+        video_clip=None,
     ):
         return self.run(
             model_name=model_name,
@@ -1245,6 +1339,7 @@ class AILab_QwenVL_GGUF_Advanced(QwenVLGGUFBase):
             frame_count=frame_count,
             duration=duration,
             custom_system_prompt=custom_system_prompt,
+            video_clip=video_clip,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,

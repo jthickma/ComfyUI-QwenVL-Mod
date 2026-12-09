@@ -284,9 +284,9 @@ class ChatProtocolTests(unittest.TestCase):
             def load_model(self, *args):
                 pass
 
-            def generate(self, *args, **kwargs):
+            def generate(self, prompt, image, image2, image3, frame_count, *args, **kwargs):
                 self.kwargs = kwargs
-                self.frame_count = args[3]
+                self.frame_count = frame_count
                 return '{"message":"ok","actions":[]}'
 
         previous = sys.modules.get("AILab_QwenVL")
@@ -311,6 +311,8 @@ class ChatProtocolTests(unittest.TestCase):
 
     def test_gguf_chat_reencodes_video_frames_as_images(self):
         class FakeBase:
+            is_qwen4 = False
+
             def _load_model(self, *args):
                 pass
 

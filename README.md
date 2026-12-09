@@ -339,11 +339,42 @@ These entries use the same runtime defaults as the existing DavidAU models.
 A compatible `llama-cpp-python` build is required; catalog registration does not
 verify live inference. Selecting an MTP file does not enable speculative decoding.
 
+#### Qwen4-35B-A3B Uncensored GGUF
+
+Select `AD-IQ4_XS`, `AD-Q4_K_M`, `AD-Q5_K_M`, or `AD-Q6_K` from the
+`Qwen4-35B-A3B-Uncensored-` entries. Each entry opens the first GGUF shard
+and uses the second shard for the PLE table. The two shards and the BF16
+projector come from the same Hugging Face repository. The node fetches missing
+files on first use. The text-only Prompt Enhancer needs only the two shards.
+[AtomicChat model card](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF)
+
+Use a CUDA build of JamePeng's `llama-cpp-python` with `qwen4exp` and
+video-enabled MTMD support in the VPS's ComfyUI Python environment. The
+0.4.10 Linux CUDA release includes Qwen4 support. For video, put `ffmpeg`
+and `ffprobe` on the ComfyUI server's PATH. Restart ComfyUI after installing
+the backend. [JamePeng Linux CUDA release](https://github.com/JamePeng/llama-cpp-python/releases/tag/v0.4.10-cu132-linux-20261205)
+
+- In a GGUF or Unified workflow, connect an uploaded image to `image` or
+  connect the `VIDEO` output of **Load Video** to `video_clip`. The `video`
+  input still accepts an existing batch of frames.
+- In Qwen Chat, select a Qwen4 quant and attach an image or video with the
+  attachment button. Full clips are uploaded to the server. MTMD processes
+  the visual track across the clip with a 1 FPS sampling target. Clip size
+  must fit the server and reverse proxy upload limits. Sampled visual tokens
+  count toward the model context.
+- Basic workflow nodes use Qwen's non-thinking preset of temperature
+  `0.7`, top-p `0.80`, top-k `20`, min-p `0`, presence penalty `1.5`,
+  and repeat penalty `1.0`. Advanced node sampler widgets override the
+  corresponding values. Qwen Chat uses Qwen4 sampling defaults with a
+  temperature override available in the sidebar. AtomicChat's published
+  `AD-IQ4_XS` long-context thinking preset uses different settings for that
+  specific workload. [Qwen sampling settings](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices)
+
 This repo includes **GGUF** nodes powered by `llama-cpp-python` (separate from the Transformers-based nodes).
 
 - **Nodes**: `QwenVL (GGUF)`, `QwenVL (GGUF Advanced)`, `QwenVL Prompt Enhancer (GGUF)`
 - **Model folder** (default): `ComfyUI/models/llm/GGUF/` (configurable via `gguf_models.json`)
-- **Vision requirement**: install a vision-capable `llama-cpp-python` wheel that provides `Qwen3VLChatHandler` / `Qwen25VLChatHandler`  
+- **Qwen 2.5 and Qwen 3 vision requirement**: install a vision-capable `llama-cpp-python` build that provides `Qwen3VLChatHandler` / `Qwen25VLChatHandler`.
   See [llama-cpp-python install guide](https://github.com/abetlen/llama-cpp-python)
 
 ## **🗂️ Config Files**

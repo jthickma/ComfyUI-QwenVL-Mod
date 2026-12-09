@@ -7,6 +7,7 @@ const GGUF_PREFIX = "GGUF: ";
 const HF_PREFIX = "HF: ";
 const modelBackend = () => (state.model || "").startsWith(HF_PREFIX) ? "hf" : "gguf";
 const bareModel = () => (state.model || "").replace(/^(GGUF|HF): /, "");
+const usesFullVideo = () => modelBackend() === "gguf" && bareModel().startsWith("Qwen4-35B-A3B-Uncensored-AD-");
 const TRANSLATIONS = {
     en: {
         empty: "Ask me to analyze or modify the parameters of the open workflow.", user: "You", thinking: "Thinking",
@@ -18,8 +19,8 @@ const TRANSLATIONS = {
         aborted: "Request stopped. Backend inference may still be running.", loadingModels: "Loading models…",
         modelsUnavailable: "Models unavailable: {error}", model: "Model", maxTokens: "Max tokens",
         temperature: "Temperature", attach: "Attach image or video", send: "Send", repeat: "Repeat", repeatTitle: "Load the latest user message into the input",
-        stop: "Stop", newChat: "New chat", initializing: "Initializing…", preparingImage: "Preparing image…", preparingVideo: "Extracting video frames…",
-        imageAttached: "Image attached: it will be used instead of workflow images", videoAttached: "Video attached: sampled frames will be sent to Qwen", attachedVideo: "Attached video", nothingToRepeat: "No message to repeat",
+        stop: "Stop", newChat: "New chat", initializing: "Initializing…", preparingImage: "Preparing image…", preparingVideo: "Preparing video…",
+        imageAttached: "Image attached: it will be used instead of workflow images", videoAttached: "Video attached", attachedVideo: "Attached video", nothingToRepeat: "No message to repeat",
         newConversation: "New conversation", placeholder: "Example: set 25 steps in KSampler and run the workflow",
         unloadError: "Unable to unload the chat model from memory", workflowQueued: "workflow added to the queue",
         invalidNumber: "{widget}: invalid numeric value", invalidBoolean: "{widget}: invalid boolean value",
@@ -44,8 +45,8 @@ const TRANSLATIONS = {
         aborted: "Attesa interrotta. L’inferenza backend potrebbe essere ancora in corso.", loadingModels: "Caricamento modelli…",
         modelsUnavailable: "Modelli non disponibili: {error}", model: "Modello", maxTokens: "Max tokens",
         temperature: "Temperatura", attach: "Allega immagine o video", send: "Invia", repeat: "Ripeti", repeatTitle: "Ricarica l'ultimo messaggio utente nell'input",
-        stop: "Stop", newChat: "Nuova chat", initializing: "Inizializzazione…", preparingImage: "Preparazione dell’immagine…", preparingVideo: "Estrazione frame del video…",
-        imageAttached: "Immagine allegata: sarà usata al posto di quelle del workflow", videoAttached: "Video allegato: i frame campionati saranno inviati a Qwen", attachedVideo: "Video allegato", nothingToRepeat: "Nessun messaggio da ripetere",
+        stop: "Stop", newChat: "Nuova chat", initializing: "Inizializzazione…", preparingImage: "Preparazione dell’immagine…", preparingVideo: "Preparazione del video…",
+        imageAttached: "Immagine allegata: sarà usata al posto di quelle del workflow", videoAttached: "Video allegato", attachedVideo: "Video allegato", nothingToRepeat: "Nessun messaggio da ripetere",
         newConversation: "Nuova conversazione", placeholder: "Es: imposta 25 step nel KSampler e avvia il workflow",
         unloadError: "Impossibile scaricare il modello chat dalla memoria", workflowQueued: "workflow aggiunto alla coda",
         invalidNumber: "{widget}: valore numerico non valido", invalidBoolean: "{widget}: valore booleano non valido",
@@ -67,6 +68,7 @@ const DEFAULT_STATE = {
     model: "",
     maxTokens: 1024,
     temperature: 0.2,
+    qwen4Temperature: null,
     thinking: false,
     config: "auto",
     messages: [],
@@ -408,14 +410,12 @@ async function extractVideoFrames(blob, maxFrames = VIDEO_FRAME_COUNT) {
     }
 }
 
-async function attachVideo(file) {
-    const frames = await extractVideoFrames(file);
-    if (attachedImage?.previewUrl) URL.revokeObjectURL(attachedImage.previewUrl);
-    attachedImage = null;
+function attachVideo(file, name = file.name) {
+    clearAttachment();
     attachedVideo = {
-        frames,
+        file,
         previewUrl: URL.createObjectURL(file),
-        name: file.name || t("attachedVideo"),
+        name: name || t("attachedVideo"),
     };
     renderAttachment();
 }
@@ -477,14 +477,7 @@ async function useOutputAsset(asset, node = null) {
     const blob = await response.blob();
     if (node) syncAssetNode(node, asset.value);
     if (/\.(mp4|webm|mov)$/i.test(asset.filename)) {
-        attachedVideo = {
-            frames: await extractVideoFrames(blob),
-            previewUrl: URL.createObjectURL(blob),
-            name: asset.filename,
-        };
-        if (attachedImage?.previewUrl) URL.revokeObjectURL(attachedImage.previewUrl);
-        attachedImage = null;
-        renderAttachment();
+        attachVideo(blob, asset.filename);
         closeAssets();
         setStatus(node ? t("assetSynced", { node: node.id }) : t("videoAttached"));
         return;
@@ -690,33 +683,51 @@ async function sendMessage() {
         setStatus(t("analyzingWorkflow"));
     }
     try {
+        const attachment = attachedVideo;
+        const qwen4 = usesFullVideo();
+        const payload = {
+            backend: modelBackend(),
+            model: bareModel(),
+            messages: state.messages,
+            graph: snapshotGraph(),
+            images,
+            directives: { config, text: rawText },
+            options: {
+                max_tokens: state.maxTokens,
+                temperature: qwen4 ? state.qwen4Temperature : state.temperature,
+                ...(qwen4 ? {} : { top_p: 0.9, repetition_penalty: 1.05 }),
+                quantization: "8-bit (Balanced)",
+                attention_mode: "auto",
+                device: "auto",
+                seed: Math.floor(Math.random() * 4294967294) + 1,
+                thinking: state.thinking,
+            },
+        };
+        let body;
+        let headers;
+        if (qwen4 && attachment) {
+            body = new FormData();
+            body.append("payload", JSON.stringify(payload));
+            body.append("video", attachment.file, attachment.name);
+        } else {
+            if (attachment) {
+                attachment.frames ??= await extractVideoFrames(attachment.file);
+                payload.video = attachment.frames;
+            }
+            body = JSON.stringify(payload);
+            headers = { "Content-Type": "application/json" };
+        }
         const response = await api.fetchApi("/qwenvl/chat", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             signal: controller.signal,
-            body: JSON.stringify({
-                backend: modelBackend(),
-                model: bareModel(),
-                messages: state.messages,
-                graph: snapshotGraph(),
-                images,
-                video: attachedVideo?.frames || [],
-                directives: { config, text: rawText },
-                options: {
-                    max_tokens: state.maxTokens,
-                    temperature: state.temperature,
-                    top_p: 0.9,
-                    repetition_penalty: 1.05,
-                    quantization: "8-bit (Balanced)",
-                    attention_mode: "auto",
-                    device: "auto",
-                    seed: Math.floor(Math.random() * 4294967294) + 1,
-                    thinking: state.thinking,
-                },
-            }),
+            body,
         });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.error || `HTTP ${response.status} ${response.statusText}`);
+        }
         const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         const result = await applyActions(data.actions);
         let answer = data.message || t("completed");
         if (result.applied.length) answer += `\n\n${t("applied")}:\n- ${result.applied.join("\n- ")}`;
@@ -770,7 +781,15 @@ function populateModels() {
         state.model = models.includes(preferred) ? preferred : models[0] || "";
     }
     elements.model.value = state.model;
+    renderTemperature();
     saveState();
+}
+
+function renderTemperature() {
+    const qwen4 = usesFullVideo();
+    const value = qwen4 ? state.qwen4Temperature : state.temperature;
+    elements.temperature.value = value == null ? "" : String(value);
+    elements.temperature.placeholder = qwen4 ? (state.thinking ? "1.0" : "0.7") : "";
 }
 
 function buildSidebar(container) {
@@ -878,7 +897,7 @@ function buildSidebar(container) {
     elements.temperature.min = "0";
     elements.temperature.max = "2";
     elements.temperature.step = "0.1";
-    elements.temperature.value = String(state.temperature);
+    renderTemperature();
     elements.temperature.title = "Temperature";
     elements.thinking = createElement("input");
     elements.thinking.type = "checkbox";
@@ -952,6 +971,7 @@ function buildSidebar(container) {
     });
     elements.model.addEventListener("change", () => {
         state.model = elements.model.value;
+        renderTemperature();
         saveState();
     });
     elements.maxTokens.addEventListener("change", () => {
@@ -960,12 +980,18 @@ function buildSidebar(container) {
         saveState();
     });
     elements.temperature.addEventListener("change", () => {
-        state.temperature = Math.min(2, Math.max(0, Number(elements.temperature.value) || 0));
-        elements.temperature.value = String(state.temperature);
+        const value = Math.min(2, Math.max(0, Number(elements.temperature.value) || 0));
+        if (usesFullVideo()) {
+            state.qwen4Temperature = elements.temperature.value === "" ? null : value;
+        } else {
+            state.temperature = value;
+        }
+        renderTemperature();
         saveState();
     });
     elements.thinking.addEventListener("change", () => {
         state.thinking = elements.thinking.checked;
+        renderTemperature();
         saveState();
     });
     elements.attach.addEventListener("click", () => elements.fileInput.click());

@@ -1,6 +1,17 @@
 {
   "base_dir": "LLM/GGUF",
   "qwenVL_model": {
+    "Qwen4-35B-A3B-Uncensored-GGUF": {
+      "author": "AtomicChat",
+      "repo_id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+      "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "model_files": [
+        "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf"
+      ]
+    },
     "Qwen3.8-27B-TWIN-TURBO-Fable-Cold-Fusion-709-ULTRA-HERETIC-Uncensored-NM-DAU-NEO-MTP-GGUF": {
       "author": "DavidAU",
       "repo_name": "Qwen3.8-27B-TWIN-TURBO-Fable-Cold-Fusion-709-ULTRA-HERETIC-Uncensored-NM-DAU-NEO-MTP-GGUF",

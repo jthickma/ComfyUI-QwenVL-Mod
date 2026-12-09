@@ -85,6 +85,7 @@ class QwenVL_Unified:
                 "frame_count": ("INT", {"default": 16, "min": 1, "max": 64, "tooltip": TOOLTIPS.get("frame_count", "")}),
                 "duration": (DURATION_OPTIONS, {"default": DEFAULT_DURATION, "tooltip": "Clip length for duration-aware presets (MiniMax/LTX/Wan). Ignored by image presets."}),
                 "custom_system_prompt": CUSTOM_SYSTEM_PROMPT_INPUT,
+                "video_clip": _gguf.QWEN4_VIDEO_INPUT,
             },
         }
 
@@ -111,6 +112,7 @@ class QwenVL_Unified:
         frame_count=16,
         duration=DEFAULT_DURATION,
         custom_system_prompt="",
+        video_clip=None,
     ):
         if model_name.startswith(GGUF_PREFIX):
             m = model_name[len(GGUF_PREFIX):]
@@ -121,8 +123,8 @@ class QwenVL_Unified:
                 camera_tag=camera_tag,
                 prompt=prompt,
                 max_tokens=max_tokens,
-                temperature=0.25,
-                top_p=0.9,
+                temperature=None if _gguf.is_qwen4_model(m) else 0.25,
+                top_p=None if _gguf.is_qwen4_model(m) else 0.9,
                 repetition_penalty=1.0,
                 frame_count=frame_count,
                 ctx=32768,
@@ -141,7 +143,11 @@ class QwenVL_Unified:
                 video=video,
                 duration=duration,
                 custom_system_prompt=custom_system_prompt,
+                video_clip=video_clip,
             )
+
+        if video_clip is not None and not passthrough and not keep_last_prompt:
+            raise ValueError("The video_clip input requires a Qwen4 GGUF model. Use video for a frame batch.")
 
         if model_name.startswith(HF_PREFIX):
             m = model_name[len(HF_PREFIX):]
@@ -222,6 +228,7 @@ class QwenVL_Unified_Advanced(QwenVL_Unified):
                 "video": ("IMAGE", {"tooltip": "Video frames input. Use frame_count to control how many frames are sampled."}),
                 "duration": (DURATION_OPTIONS, {"default": DEFAULT_DURATION, "tooltip": "Clip length for duration-aware presets (MiniMax/LTX/Wan). Ignored by image presets."}),
                 "custom_system_prompt": CUSTOM_SYSTEM_PROMPT_INPUT,
+                "video_clip": _gguf.QWEN4_VIDEO_INPUT,
             },
         }
 
@@ -257,6 +264,7 @@ class QwenVL_Unified_Advanced(QwenVL_Unified):
         video=None,
         duration=DEFAULT_DURATION,
         custom_system_prompt="",
+        video_clip=None,
     ):
         if model_name.startswith(GGUF_PREFIX):
             m = model_name[len(GGUF_PREFIX):]
@@ -287,7 +295,11 @@ class QwenVL_Unified_Advanced(QwenVL_Unified):
                 video=video,
                 duration=duration,
                 custom_system_prompt=custom_system_prompt,
+                video_clip=video_clip,
             )
+
+        if video_clip is not None and not passthrough and not keep_last_prompt:
+            raise ValueError("The video_clip input requires a Qwen4 GGUF model. Use video for a frame batch.")
 
         if model_name.startswith(HF_PREFIX):
             m = model_name[len(HF_PREFIX):]

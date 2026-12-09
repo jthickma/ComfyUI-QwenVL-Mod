@@ -1,8 +1,10 @@
 """Dependency-free tests of the actual VL methods (no models or ComfyUI needed)."""
 import ast
 import sys
+import time
 import types
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -29,6 +31,7 @@ class CustomVLTests(unittest.TestCase):
         torch.is_tensor.return_value = False
         return dict(
             DEFAULT_DURATION="6s", torch=torch, PROMPT_CACHE={}, LAST_SAVED_PROMPT="",
+            ExitStack=ExitStack, is_qwen4_model=lambda name: False,
             SYSTEM_PROMPTS={"IMG › Detailed": "existing template"},
             expand_wildcard_tokens=lambda p: p.replace("__tag__", "expanded"),
             resolve_vl_preset=lambda p, d: (p, p),
@@ -138,8 +141,27 @@ class CustomVLTests(unittest.TestCase):
         self.assertEqual(messages[1]["content"], [{"type": "text", "text": "user text"}])
         self.assertEqual(node.model.generate.call_args.kwargs["max_new_tokens"], 1000)
 
+    def test_qwen4_sends_one_full_video_part_alongside_images(self):
+        ns = self.namespace()
+        ns.update(Path=Path, time=time, shutil=types.SimpleNamespace(which=lambda tool: tool))
+        invoke = load_method("AILab_QwenVL_GGUF.py", "QwenVLGGUFBase", "_invoke", ns)
+        node = MagicMock(is_qwen4=True, qwen4_top_k=20)
+        node.chat_handler.extra_template_arguments = {}
+        node.llm.create_chat_completion.return_value = {"choices": [{"message": {"content": "answer"}}]}
+
+        clip = Path("/tmp/clip.mp4")
+        result = invoke(node, "", "Compare these", ["image-data"], 128, None, None, None, 1,
+                        raw_output=True, video_path=clip)
+        self.assertEqual(result, "answer")
+        request = node.llm.create_chat_completion.call_args.kwargs
+        parts = request["messages"][-1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["text", "image_url", "video"])
+        self.assertEqual(parts[-1]["video"], str(clip))
+        self.assertEqual((request["temperature"], request["top_p"], request["top_k"]), (0.7, 0.8, 20))
+        self.assertEqual(node.chat_handler.extra_template_arguments, {"enable_thinking": False})
+
     def test_all_vl_schemas_and_wrappers_accept_custom_prompt(self):
-        # Also check that the new optional widget is last, preserving saved values.
+        # Socket-only inputs can follow the custom prompt without shifting saved widgets.
         for filename, classes in (
             ("AILab_QwenVL.py", ("AILab_QwenVL", "AILab_QwenVL_Advanced")),
             ("AILab_QwenVL_GGUF.py", ("AILab_QwenVL_GGUF", "AILab_QwenVL_GGUF_Advanced")),
@@ -160,9 +182,14 @@ class CustomVLTests(unittest.TestCase):
                         _combined_model_list=lambda: ["test"], _default_model=lambda: "test",
                     )
                     ns["TOOLTIPS"] = type("Tooltips", (dict,), {"__missing__": lambda self, k: ""})()
+                    ns["QWEN4_VIDEO_INPUT"] = ("VIDEO", {})
+                    ns["_gguf"] = types.SimpleNamespace(
+                        QWEN4_VIDEO_INPUT=ns["QWEN4_VIDEO_INPUT"], is_qwen4_model=ns["is_qwen4_model"],
+                    )
                     schema = load_method(filename, classname, "INPUT_TYPES", ns)(object)
                     self.assertIn("custom", schema["required"]["preset_prompt"][0])
-                    self.assertEqual(list(schema["optional"])[-1], "custom_system_prompt")
+                    widgets = [key for key, (kind, _) in schema["optional"].items() if kind != "VIDEO"]
+                    self.assertEqual(widgets[-1], "custom_system_prompt")
                     self.assertEqual(schema["required"]["max_tokens"][1]["max"], 32000)
                     process = load_method(filename, classname, "process", ns)
                     import inspect
