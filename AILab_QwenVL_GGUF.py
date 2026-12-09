@@ -719,6 +719,7 @@ class QwenVLGGUFBase:
         self.chat_handler = None
         if is_qwen4:
             self.chat_handler = GenericMTMDChatHandler(
+                chat_format=None,  # Use the chat template embedded in the model GGUF.
                 mmproj_path=str(mmproj_path),
                 image_max_tokens=img_max,
                 batch_max_tokens=min(n_batch_val, 1024),

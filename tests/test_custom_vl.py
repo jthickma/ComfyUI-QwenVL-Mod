@@ -1,12 +1,14 @@
 """Dependency-free tests of the actual VL methods (no models or ComfyUI needed)."""
 import ast
+import inspect
 import sys
+import tempfile
 import time
 import types
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -140,6 +142,46 @@ class CustomVLTests(unittest.TestCase):
         self.assertEqual(messages[0], {"role": "system", "content": "system rules"})
         self.assertEqual(messages[1]["content"], [{"type": "text", "text": "user text"}])
         self.assertEqual(node.model.generate.call_args.kwargs["max_new_tokens"], 1000)
+
+    def test_qwen4_loader_uses_embedded_chat_template(self):
+        class GenericMTMDChatHandler:
+            def __init__(self, chat_format, mmproj_path, **kwargs):
+                self.chat_format = chat_format
+                self.mmproj_path = mmproj_path
+
+        class Llama:
+            def __init__(self, *, model_shards, chat_handler, **kwargs):
+                self.chat_handler = chat_handler
+
+        llama_cpp = types.ModuleType("llama_cpp")
+        llama_cpp.Llama = Llama
+        multimodal = types.ModuleType("llama_cpp.llama_multimodal")
+        multimodal.GenericMTMDChatHandler = GenericMTMDChatHandler
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "model.gguf"
+            mmproj_path = Path(directory) / "mmproj.gguf"
+            model_path.touch()
+            mmproj_path.touch()
+            resolved = types.SimpleNamespace(
+                repo_id="qwen4", model_filename=str(model_path), mmproj_filename=str(mmproj_path),
+                context_length=8192, n_batch=512, top_k=20, pool_size=1, image_max_tokens=1024,
+            )
+            ns = self.namespace()
+            ns.update(
+                Path=Path, inspect=inspect, QWEN4_REPO_ID=resolved.repo_id,
+                _resolve_model_entry=lambda name: resolved, _qwen4_model_shards=lambda path: [],
+                _pick_device=lambda device: "cpu", read_gguf_architecture=lambda path: "qwen4exp",
+                _filter_kwargs_for_callable=lambda fn, kwargs: kwargs,
+            )
+            load_model = load_method("AILab_QwenVL_GGUF.py", "QwenVLGGUFBase", "_load_model", ns)
+            node = MagicMock(llm=None)
+            with patch.dict(sys.modules, {"llama_cpp": llama_cpp, "llama_cpp.llama_multimodal": multimodal}):
+                load_model(node, "qwen4", "cpu", None, None, None, None, None, None)
+
+        self.assertIsNone(node.chat_handler.chat_format)
+        self.assertEqual(node.chat_handler.mmproj_path, str(mmproj_path))
+        self.assertIs(node.llm.chat_handler, node.chat_handler)
 
     def test_qwen4_sends_one_full_video_part_alongside_images(self):
         ns = self.namespace()
